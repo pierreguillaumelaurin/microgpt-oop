@@ -1,6 +1,3 @@
-input = File.read('input.txt')
-docs = input.lines.map(&:chomp).shuffle
-
 class Tokenizer
   attr_reader :bos, :uniq_chars
 
@@ -102,6 +99,7 @@ class Model
 
   def initialize(tokenizer:, random: Random.new(42), n_layer: 1, n_embed: 16, block_size: 16,
                  n_head: 4)
+    @tokenizer = tokenizer
     @random = random
     @vocab_size = tokenizer.vocab_size
     @n_layer = n_layer
@@ -190,6 +188,59 @@ class Model
     exps.map { |exp| exp / total }
   end
 
+  def loss(doc)
+    tokens = [@tokenizer.bos] + doc.each_char.map do |ch|
+      @tokenizer.uniq_chars.index(ch)
+    end + [@tokenizer.bos]
+    sequence_length = [block_size, tokens.length - 1].min
+
+    # Build the computation graph all the way to the loss
+    key = Array.new(n_layers) { [] }
+    value = Array.new(n_layers) { [] }
+    losses = []
+
+    sequence_length.times do |pos_id|
+      token_id = tokens[pos_id]
+      target_id = tokens[pos_id + 1]
+      logits = gpt(token_id, pos_id, key, value)
+      probabilities = softmax(logits)
+      loss_target = probabilities[target_id].log * -1
+      losses << loss_target
+    end
+    losses.sum / sequence_length
+  end
+
+  def train(docs, steps: 1000)
+    learning_rate = 0.01
+    beta1 = 0.85
+    beta2 = 0.99
+    epsilon_adam = 1e-8
+
+    parameters = params
+    first_moment_buffer = [0.0] * parameters.length
+    second_moment_buffer = [0.0] * parameters.length
+
+    last_loss = nil
+    steps.times do |step|
+      loss = self.loss(docs[step % docs.length])
+      last_loss = loss.data
+      loss.backward
+
+      # Adam optimizer update: update the model parameters based on the corresponding gradients
+      linear_learning_rate_decay = learning_rate * (1 - step.fdiv(steps))
+
+      parameters.each_with_index do |param, i|
+        first_moment_buffer[i] = (beta1 * first_moment_buffer[i]) + ((1 - beta1) * param.grad)
+        second_moment_buffer[i] = (beta2 * second_moment_buffer[i]) + ((1 - beta2) * (param.grad**2))
+        m_hat = first_moment_buffer[i] / (1 - (beta1**(step + 1)))
+        v_hat = second_moment_buffer[i] / (1 - (beta2**(step + 1)))
+        param.data -= linear_learning_rate_decay * m_hat / (Math.sqrt(v_hat) + epsilon_adam)
+        param.grad = 0
+      end
+    end
+    last_loss
+  end
+
   private
 
   def linear_transformation(vector, weights_matrix)
@@ -223,54 +274,12 @@ class Model
   end
 end
 
+return unless $PROGRAM_NAME == __FILE__
+
+docs = File.readlines(File.join(__dir__, 'input.txt'), chomp: true).shuffle
 tokenizer = Tokenizer.new(docs.join)
 model = Model.new(tokenizer: tokenizer)
-
-learning_rate = 0.01
-beta1 = 0.85
-beta2 = 0.99
-epsilon_adam = 1e-8
-
-params = model.params
-first_moment_buffer = [0.0] * params.length
-second_moment_buffer = [0.0] * params.length
-
-steps = 1000
-steps.times do |step|
-  doc = docs[step % docs.length]
-  tokens = [tokenizer.bos] + doc.each_char.map do |ch|
-    tokenizer.uniq_chars.index(ch)
-  end + [tokenizer.bos]
-  sequence_length = [model.block_size, tokens.length - 1].min
-
-  # Build the computation graph all the way to the loss
-  key = Array.new(model.n_layers) { [] }
-  value = Array.new(model.n_layers) { [] }
-  losses = []
-
-  sequence_length.times do |pos_id|
-    token_id = tokens[pos_id]
-    target_id = tokens[pos_id + 1]
-    logits = model.gpt(token_id, pos_id, key, value)
-    probabilities = model.softmax(logits)
-    loss_target = probabilities[target_id].log * -1
-    losses << loss_target
-  end
-  loss = losses.sum / sequence_length
-  loss.backward
-
-  # Adam optimizer update: update the model parameters based on the corresponding gradients
-  linear_learning_rate_decay = learning_rate * (1 - step.fdiv(steps))
-
-  params.each_with_index do |param, i|
-    first_moment_buffer[i] = (beta1 * first_moment_buffer[i]) + ((1 - beta1) * param.grad)
-    second_moment_buffer[i] = (beta2 * second_moment_buffer[i]) + ((1 - beta2) * (param.grad**2))
-    m_hat = first_moment_buffer[i] / (1 - (beta1**(step + 1)))
-    v_hat = second_moment_buffer[i] / (1 - (beta2**(step + 1)))
-    param.data -= linear_learning_rate_decay * m_hat / (Math.sqrt(v_hat) + epsilon_adam)
-    param.grad = 0
-  end
-end
+model.train(docs)
 
 # Inference
 temperature = 0.9
