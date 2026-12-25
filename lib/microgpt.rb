@@ -1,3 +1,6 @@
+require_relative 'value'
+require_relative 'vector'
+
 class Tokenizer
   attr_reader :bos, :uniq_chars
 
@@ -8,80 +11,6 @@ class Tokenizer
 
   def vocab_size
     @uniq_chars.length + 1 # 1 for bos
-  end
-end
-
-class Value
-  attr_reader :children, :local_grads
-  attr_accessor :grad, :data
-
-  def initialize(data, children = [], local_grads = [])
-    @data = data
-    @grad = 0
-    @children = children
-    @local_grads = local_grads
-  end
-
-  def +(other)
-    other = Value.new(other) unless other.is_a?(Value)
-    Value.new(@data + other.data, [self, other], [1, 1])
-  end
-
-  def *(other)
-    other = Value.new(other) unless other.is_a?(Value)
-    Value.new(@data * other.data, [self, other], [other.data, @data])
-  end
-
-  def -(other)
-    self + (other * -1)
-  end
-
-  def /(other)
-    self * (other**-1)
-  end
-
-  def **(other)
-    Value.new(@data**other, [self], [other * (@data**(other - 1))])
-  end
-
-  def log
-    Value.new(Math.log(@data), [self], [1 / @data])
-  end
-
-  def exp
-    Value.new(Math.exp(@data), [self], [Math.exp(@data)])
-  end
-
-  def relu
-    Value.new([0, @data].max, [self], [@data.positive? ? 1.0 : 0.0])
-  end
-
-  def coerce(other)
-    [Value.new(other), self]
-  end
-
-  def backward
-    topo = []
-    visited = Set.new
-    topological_order = lambda do |value|
-      next unless visited.add?(value)
-
-      value.children.each { |child| topological_order.call(child) }
-      topo << value
-    end
-
-    topological_order.call(self)
-    @grad = 1
-
-    topo.reverse_each do |value|
-      value.children.zip(value.local_grads) do |child, local_grad|
-        child.grad += local_grad * value.grad
-      end
-    end
-  end
-
-  def inspect
-    "Value(data=#{@data}, grad=#{grad})"
   end
 end
 
@@ -133,9 +62,9 @@ class Model
   end
 
   def gpt(token_id, pos_id, keys, values)
-    token_embedding = @wte[token_id]
-    position_embedding = @wpe[pos_id]
-    x = token_embedding.zip(position_embedding).map { |token, position| token + position }
+    token_embedding = Vector.new(@wte[token_id])
+    position_embedding = Vector.new(@wpe[pos_id])
+    x = token_embedding + position_embedding
     x = root_mean_square_normalization(x)
     @layers.each_with_index do |layer, layer_index|
       # Multi head attention block
@@ -154,9 +83,7 @@ class Model
         head_values = values[layer_index].map { |value| value.slice(offset, @head_dim) }
 
         attention_logits = head_keys.map do |key|
-          head_query.zip(key).sum do |qj, kj|
-            qj * kj
-          end / Math.sqrt(@head_dim)
+          head_query.dot(key) / Math.sqrt(@head_dim)
         end
 
         attention_weights = softmax(attention_logits)
@@ -167,7 +94,7 @@ class Model
       end
 
       x = linear_transformation(x_attention, layer.attn_wo)
-      x = x.zip(x_residual).map { |a, b| a + b }
+      x += x_residual
 
       # MLP block
       x_residual = x
@@ -175,7 +102,7 @@ class Model
       x = linear_transformation(x, layer.mlp_fc1)
       x = x.map(&:relu)
       x = linear_transformation(x, layer.mlp_fc2)
-      x = x.zip(x_residual).map { |a, b| a + b }
+      x += x_residual
     end
 
     linear_transformation(x, @lm_head)
@@ -231,7 +158,8 @@ class Model
 
       parameters.each_with_index do |param, i|
         first_moment_buffer[i] = (beta1 * first_moment_buffer[i]) + ((1 - beta1) * param.grad)
-        second_moment_buffer[i] = (beta2 * second_moment_buffer[i]) + ((1 - beta2) * (param.grad**2))
+        second_moment_buffer[i] =
+          (beta2 * second_moment_buffer[i]) + ((1 - beta2) * (param.grad**2))
         m_hat = first_moment_buffer[i] / (1 - (beta1**(step + 1)))
         v_hat = second_moment_buffer[i] / (1 - (beta2**(step + 1)))
         param.data -= linear_learning_rate_decay * m_hat / (Math.sqrt(v_hat) + epsilon_adam)
@@ -244,18 +172,14 @@ class Model
   private
 
   def linear_transformation(vector, weights_matrix)
-    weights_matrix.map do |row|
-      row.zip(vector).sum do |weight, input_value|
-        weight * input_value
-      end
-    end
+    Vector.new(weights_matrix.map { |row| Vector.new(row).dot(vector) })
   end
 
   def root_mean_square_normalization(vector)
-    mean_square = vector.sum { |value| value**2 } / vector.length
+    mean_square = vector.sum { |value| value**2 } / vector.size
     scale = (mean_square + 1e-5)**-0.5
 
-    vector.map { |value| value * scale }
+    vector * scale
   end
 
   def matrix(n_output_features, n_input_features, standard_deviation: 0.08)

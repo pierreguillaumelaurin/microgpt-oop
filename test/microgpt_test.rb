@@ -1,5 +1,5 @@
 require 'minitest/autorun'
-require_relative '../microgpt'
+require_relative '../lib/microgpt'
 
 class MicroGPTTest < Minitest::Test
   # Reference values from the original MicroGPT using this small model.
@@ -38,7 +38,7 @@ class MicroGPTTest < Minitest::Test
                 0.0758240573, -0.0180371407, -0.0524975225, 0.0776445111,
                 -0.0551399588, -0.0488024102]
     assert_close expected, sample_weights.map(&:data)
-    assert @model.params.all? { |param| param.grad.zero? }
+    assert(@model.params.all? { |param| param.grad.zero? })
   end
 
   private
