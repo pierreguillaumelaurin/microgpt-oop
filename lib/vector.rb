@@ -2,6 +2,10 @@ class Vector
   include Enumerable
 
   def initialize(elements)
+    unless elements.is_a?(Array) && elements.all?(Value)
+      raise ArgumentError, 'Vector elements must be Value objects'
+    end
+
     @elements = elements
   end
 
@@ -25,6 +29,10 @@ class Vector
     zip(other).sum { |a, b| a * b }
   end
 
+  def relu
+    Vector.new(map(&:relu))
+  end
+
   def slice(offset, length)
     Vector.new(@elements.slice(offset, length))
   end
@@ -35,5 +43,12 @@ class Vector
 
   def [](index)
     @elements[index]
+  end
+
+  def root_mean_square_normalization
+    mean_square = sum { |value| value**2 } / size
+    scale = (mean_square + 1e-5)**-0.5
+
+    self * scale
   end
 end

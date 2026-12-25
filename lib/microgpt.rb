@@ -1,3 +1,4 @@
+require_relative 'matrix'
 require_relative 'value'
 require_relative 'vector'
 
@@ -37,24 +38,24 @@ class Model
     @n_head = n_head
     @head_dim = @n_embed / @n_head
 
-    @wte = matrix(@vocab_size, @n_embed) # token embedding table
-    @wpe = matrix(@block_size, @n_embed) # position embedding table
-    @lm_head = matrix(@vocab_size, @n_embed) # project hidden state to next token logits
+    @wte = Matrix.random(@vocab_size, @n_embed, random:) # token embedding table
+    @wpe = Matrix.random(@block_size, @n_embed, random:) # position embedding table
+    @lm_head = Matrix.random(@vocab_size, @n_embed, random:) # project hidden state to next token logits
 
     @layers = Array.new(n_layer) do
-      Layer.new(attn_wq: matrix(n_embed, n_embed),
-                attn_wk: matrix(n_embed, n_embed),
-                attn_wv: matrix(n_embed, n_embed),
-                attn_wo: matrix(n_embed, n_embed),
-                mlp_fc1: matrix(4 * n_embed, n_embed),
-                mlp_fc2: matrix(n_embed, 4 * n_embed))
+      Layer.new(attn_wq: Matrix.random(n_embed, n_embed, random:),
+                attn_wk: Matrix.random(n_embed, n_embed, random:),
+                attn_wv: Matrix.random(n_embed, n_embed, random:),
+                attn_wo: Matrix.random(n_embed, n_embed, random:),
+                mlp_fc1: Matrix.random(4 * n_embed, n_embed, random:),
+                mlp_fc2: Matrix.random(n_embed, 4 * n_embed, random:))
     end
   end
 
   def params
     layer_weights = @layers.map { |layer| layer.to_h.values }
 
-    [@wte, @wpe, @lm_head, layer_weights].flatten
+    [@wte, @wpe, @lm_head, layer_weights].flatten.flat_map(&:params)
   end
 
   def n_layers
@@ -62,17 +63,16 @@ class Model
   end
 
   def gpt(token_id, pos_id, keys, values)
-    token_embedding = Vector.new(@wte[token_id])
-    position_embedding = Vector.new(@wpe[pos_id])
-    x = token_embedding + position_embedding
-    x = root_mean_square_normalization(x)
+    x = @wte[token_id] + @wpe[pos_id]
+    x = x.root_mean_square_normalization
     @layers.each_with_index do |layer, layer_index|
       # Multi head attention block
       x_residual = x
-      x = root_mean_square_normalization(x)
-      q = linear_transformation(x, layer.attn_wq)
-      k = linear_transformation(x, layer.attn_wk)
-      v = linear_transformation(x, layer.attn_wv)
+      x = x.root_mean_square_normalization
+      q = layer.attn_wq * x
+      k = layer.attn_wk * x
+      v = layer.attn_wv * x
+
       keys[layer_index] << k
       values[layer_index] << v
 
@@ -93,19 +93,18 @@ class Model
         end
       end
 
-      x = linear_transformation(x_attention, layer.attn_wo)
+      x = layer.attn_wo * Vector.new(x_attention)
       x += x_residual
 
       # MLP block
       x_residual = x
-      x = root_mean_square_normalization(x)
-      x = linear_transformation(x, layer.mlp_fc1)
-      x = x.map(&:relu)
-      x = linear_transformation(x, layer.mlp_fc2)
+      x = layer.mlp_fc1 * x.root_mean_square_normalization
+      x = x.relu
+      x = layer.mlp_fc2 * x
       x += x_residual
     end
 
-    linear_transformation(x, @lm_head)
+    @lm_head * x
   end
 
   def softmax(logits)
@@ -168,39 +167,11 @@ class Model
     end
     last_loss
   end
-
-  private
-
-  def linear_transformation(vector, weights_matrix)
-    Vector.new(weights_matrix.map { |row| Vector.new(row).dot(vector) })
-  end
-
-  def root_mean_square_normalization(vector)
-    mean_square = vector.sum { |value| value**2 } / vector.size
-    scale = (mean_square + 1e-5)**-0.5
-
-    vector * scale
-  end
-
-  def matrix(n_output_features, n_input_features, standard_deviation: 0.08)
-    Array.new(n_output_features) do
-      Array.new(n_input_features) { Value.new(gaussian(standard_deviation: standard_deviation)) }
-    end
-  end
-
-  def gaussian(mean: 0.0, standard_deviation: 1.0)
-    u1 = 1.0 - @random.rand
-    u2 = @random.rand
-
-    standard_normal = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math::PI * u2)
-
-    mean + (standard_deviation * standard_normal)
-  end
 end
 
 return unless $PROGRAM_NAME == __FILE__
 
-docs = File.readlines(File.join(__dir__, 'input.txt'), chomp: true).shuffle
+docs = File.readlines(File.join(__dir__, '../input.txt'), chomp: true).shuffle
 tokenizer = Tokenizer.new(docs.join)
 model = Model.new(tokenizer: tokenizer)
 model.train(docs)
