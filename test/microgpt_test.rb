@@ -9,7 +9,7 @@ class MicroGPTTest < Minitest::Test
                        n_embed: 4, n_head: 2, block_size: 5)
   end
 
-  def test_forward_pass
+  def test_forward_pass_produces_expected_logits
     caches =
       Array.new(@model.n_layers) { KVCache.new }
     # Predict the next character after BOS, e, m.
@@ -21,7 +21,7 @@ class MicroGPTTest < Minitest::Test
     assert_close expected, logits.map(&:data)
   end
 
-  def test_backward_pass
+  def test_backward_pass_computes_expected_gradients
     @model.loss('emma').backward
 
     expected = [0.6143668044, 0.6090923313, 0.2695432323,
@@ -30,7 +30,7 @@ class MicroGPTTest < Minitest::Test
     assert_close expected, sample_weights.map(&:grad)
   end
 
-  def test_training_step
+  def test_training_step_produces_expected_loss_and_weights
     loss = @model.train(['emma'], steps: 1)
 
     assert_in_delta 1.3561334032, loss, 1e-8
@@ -38,8 +38,11 @@ class MicroGPTTest < Minitest::Test
                 0.0758240573, -0.0180371407, -0.0524975225, 0.0776445111,
                 -0.0551399588, -0.0488024102]
     assert_close expected, sample_weights.map(&:data)
+  end
 
-    # we reset the gradients after each training step
+  def test_training_step_resets_gradients
+    @model.train(['emma'], steps: 1)
+
     assert(@model.params.all? { |param| param.grad.zero? })
   end
 
