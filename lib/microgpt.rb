@@ -1,4 +1,6 @@
+require_relative 'kv_cache'
 require_relative 'matrix'
+require_relative 'transformer_block'
 require_relative 'value'
 require_relative 'vector'
 
@@ -14,15 +16,6 @@ class Tokenizer
     @uniq_chars.length + 1 # 1 for bos
   end
 end
-
-Layer = Data.define(
-  :attn_wq,
-  :attn_wk,
-  :attn_wv,
-  :attn_wo,
-  :mlp_fc1,
-  :mlp_fc2
-)
 
 class Model
   attr_reader :block_size, :random
@@ -42,76 +35,28 @@ class Model
     @wpe = Matrix.random(@block_size, @n_embed, random:) # position embedding table
     @lm_head = Matrix.random(@vocab_size, @n_embed, random:) # project hidden state to next token logits
 
-    @layers = Array.new(n_layer) do
-      Layer.new(attn_wq: Matrix.random(n_embed, n_embed, random:),
-                attn_wk: Matrix.random(n_embed, n_embed, random:),
-                attn_wv: Matrix.random(n_embed, n_embed, random:),
-                attn_wo: Matrix.random(n_embed, n_embed, random:),
-                mlp_fc1: Matrix.random(4 * n_embed, n_embed, random:),
-                mlp_fc2: Matrix.random(n_embed, 4 * n_embed, random:))
+    @blocks = Array.new(n_layer) do
+      TransformerBlock.new(n_embed:, n_head:, random:)
     end
   end
 
   def params
-    layer_weights = @layers.map { |layer| layer.to_h.values }
-
-    [@wte, @wpe, @lm_head, layer_weights].flatten.flat_map(&:params)
+    [@wte, @wpe, @lm_head, *@blocks].flat_map(&:params)
   end
 
   def n_layers
-    @layers.length
+    @blocks.length
   end
 
-  def gpt(token_id, pos_id, keys, values)
-    x = @wte[token_id] + @wpe[pos_id]
-    x = x.root_mean_square_normalization
-    @layers.each_with_index do |layer, layer_index|
-      # Multi head attention block
-      x_residual = x
-      x = x.root_mean_square_normalization
-      q = layer.attn_wq * x
-      k = layer.attn_wk * x
-      v = layer.attn_wv * x
+  def forward(token_id, pos_id, caches)
+    hidden_state = @wte[token_id] + @wpe[pos_id]
+    hidden_state = hidden_state.root_mean_square_normalization
 
-      keys[layer_index] << k
-      values[layer_index] << v
-
-      x_attention = @n_head.times.flat_map do |head|
-        offset = head * @head_dim
-        head_query = q.slice(offset, @head_dim)
-        head_keys = keys[layer_index].map { |key| key.slice(offset, @head_dim) }
-        head_values = values[layer_index].map { |value| value.slice(offset, @head_dim) }
-
-        attention_logits = head_keys.map do |key|
-          head_query.dot(key) / Math.sqrt(@head_dim)
-        end
-
-        attention_weights = softmax(attention_logits)
-
-        Array.new(@head_dim) do |j|
-          head_values.zip(attention_weights).sum { |value, weight| value[j] * weight }
-        end
-      end
-
-      x = layer.attn_wo * Vector.new(x_attention)
-      x += x_residual
-
-      # MLP block
-      x_residual = x
-      x = layer.mlp_fc1 * x.root_mean_square_normalization
-      x = x.relu
-      x = layer.mlp_fc2 * x
-      x += x_residual
+    @blocks.each_with_index do |block, i|
+      hidden_state = block.forward(hidden_state, caches[i])
     end
 
-    @lm_head * x
-  end
-
-  def softmax(logits)
-    max_val = logits.max_by(&:data).data
-    exps = logits.map { |val| (val - max_val).exp }
-    total = exps.sum
-    exps.map { |exp| exp / total }
+    @lm_head * hidden_state
   end
 
   def loss(doc)
@@ -120,16 +65,16 @@ class Model
     end + [@tokenizer.bos]
     sequence_length = [block_size, tokens.length - 1].min
 
+    caches =
+      new_caches
     # Build the computation graph all the way to the loss
-    key = Array.new(n_layers) { [] }
-    value = Array.new(n_layers) { [] }
     losses = []
 
     sequence_length.times do |pos_id|
       token_id = tokens[pos_id]
       target_id = tokens[pos_id + 1]
-      logits = gpt(token_id, pos_id, key, value)
-      probabilities = softmax(logits)
+      logits = forward(token_id, pos_id, caches)
+      probabilities = logits.softmax
       loss_target = probabilities[target_id].log * -1
       losses << loss_target
     end
@@ -167,6 +112,34 @@ class Model
     end
     last_loss
   end
+
+  def generate(temperature: 0.9)
+    caches = new_caches
+    token_id = @tokenizer.bos
+    sample = []
+
+    @block_size.times do |pos_id|
+      logits = forward(token_id, pos_id, caches)
+      probabilities = (logits * (1.0 / temperature)).softmax
+      random = @random.rand
+
+      token_id = probabilities.find_index do |p|
+        (random -= p.data).negative?
+      end || (probabilities.size - 1)
+
+      break if token_id == @tokenizer.bos
+
+      sample << @tokenizer.uniq_chars[token_id]
+    end
+
+    sample.join
+  end
+
+  private
+
+  def new_caches
+    Array.new(n_layers) { KVCache.new }
+  end
 end
 
 return unless $PROGRAM_NAME == __FILE__
@@ -176,26 +149,6 @@ tokenizer = Tokenizer.new(docs.join)
 model = Model.new(tokenizer: tokenizer)
 model.train(docs)
 
-# Inference
-temperature = 0.9
-puts "\n ---- inference (new, hallucinated names) ----"
-
-20.times do |sample_idx|
-  key = Array.new(model.n_layers) { [] }
-  value = Array.new(model.n_layers) { [] }
-  token_id = tokenizer.bos
-  sample = []
-  model.block_size.times do |pos_id|
-    logits = model.gpt(token_id, pos_id, key, value)
-    probabilities = model.softmax(logits.map { |logit| logit / temperature })
-    random = model.random.rand
-    token_id = probabilities.find_index do |p|
-      (random -= p.data).negative?
-    end || (probabilities.length - 1)
-
-    break if token_id == tokenizer.bos
-
-    sample << tokenizer.uniq_chars[token_id]
-  end
-  puts "Sample #{sample_idx + 1}: #{sample.join}"
+20.times do |i|
+  puts "Sample #{i + 1}: #{model.generate}"
 end

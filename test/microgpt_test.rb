@@ -10,12 +10,12 @@ class MicroGPTTest < Minitest::Test
   end
 
   def test_forward_pass
-    keys = [[]]
-    values = [[]]
+    caches =
+      Array.new(@model.n_layers) { KVCache.new }
     # Predict the next character after BOS, e, m.
-    @model.gpt(@tokenizer.bos, 0, keys, values)
-    @model.gpt(0, 1, keys, values)
-    logits = @model.gpt(1, 2, keys, values)
+    @model.forward(@tokenizer.bos, 0, caches)
+    @model.forward(0, 1, caches)
+    logits = @model.forward(1, 2, caches)
 
     expected = [0.2531026825, -0.1206793155, -0.3698289156, -0.0960633534]
     assert_close expected, logits.map(&:data)
@@ -38,6 +38,8 @@ class MicroGPTTest < Minitest::Test
                 0.0758240573, -0.0180371407, -0.0524975225, 0.0776445111,
                 -0.0551399588, -0.0488024102]
     assert_close expected, sample_weights.map(&:data)
+
+    # we reset the gradients after each training step
     assert(@model.params.all? { |param| param.grad.zero? })
   end
 

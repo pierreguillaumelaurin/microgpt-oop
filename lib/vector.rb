@@ -45,6 +45,14 @@ class Vector
     @elements[index]
   end
 
+  def softmax
+    max_val = max_by(&:data).data
+    exps = map { |val| (val - max_val).exp }
+    total = exps.sum
+
+    Vector.new(exps.map { |exp| exp / total })
+  end
+
   def root_mean_square_normalization
     mean_square = sum { |value| value**2 } / size
     scale = (mean_square + 1e-5)**-0.5
