@@ -1,3 +1,4 @@
+require_relative 'adam'
 require_relative 'kv_cache'
 require_relative 'matrix'
 require_relative 'transformer_block'
@@ -82,34 +83,17 @@ class Model
   end
 
   def train(docs, steps: 1000)
-    learning_rate = 0.01
-    beta1 = 0.85
-    beta2 = 0.99
-    epsilon_adam = 1e-8
-
-    parameters = params
-    first_moment_buffer = [0.0] * parameters.length
-    second_moment_buffer = [0.0] * parameters.length
-
+    optimizer = Adam.new(params)
     last_loss = nil
+
     steps.times do |step|
       loss = self.loss(docs[step % docs.length])
       last_loss = loss.data
       loss.backward
 
-      # Adam optimizer update: update the model parameters based on the corresponding gradients
-      linear_learning_rate_decay = learning_rate * (1 - step.fdiv(steps))
-
-      parameters.each_with_index do |param, i|
-        first_moment_buffer[i] = (beta1 * first_moment_buffer[i]) + ((1 - beta1) * param.grad)
-        second_moment_buffer[i] =
-          (beta2 * second_moment_buffer[i]) + ((1 - beta2) * (param.grad**2))
-        m_hat = first_moment_buffer[i] / (1 - (beta1**(step + 1)))
-        v_hat = second_moment_buffer[i] / (1 - (beta2**(step + 1)))
-        param.data -= linear_learning_rate_decay * m_hat / (Math.sqrt(v_hat) + epsilon_adam)
-        param.grad = 0
-      end
+      optimizer.step(learning_rate: 0.01 * (1 - step.fdiv(steps)))
     end
+
     last_loss
   end
 
